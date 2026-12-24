@@ -13,9 +13,9 @@ import { config } from '@/server/config'
 import { HttpError, notFound } from '@/server/http'
 import type { User } from '@/server/session'
 import { addEntry, entryDto } from '../diary/service'
-import { foodDto, searchFoods, type Food } from '../foods/service'
+import { foodDto, getFood, searchFoods, type Food } from '../foods/service'
 import { processMealPhoto } from './image'
-import { MealCatalogError, runMealAgent } from './agent'
+import { MealCatalogError, runMealAgent, withAbort } from './agent'
 import { searchMealCatalog } from './catalog-search'
 import { AI_ERROR_STATUS, AiProviderError, providerFor } from './providers'
 import { loadAiConfig } from './settings'
@@ -228,7 +228,18 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
       if (provider.completeMeal) {
         const result = await runMealAgent(provider.completeMeal.bind(provider), (q, s) => searchMealCatalog(db, user.id, q, s), jpeg.toString('base64'), user.locale, signal)
         parsed = result.analysis
-        selected = result.selected
+        selected = new Map()
+        // Recheck visibility and current metadata before building the existing match DTO.
+        // A selected catalog record may have been removed or moderated during the model turn.
+        for (const [name, food] of result.selected) {
+          try {
+            selected.set(name, await withAbort(() => getFood(db, user.id, food.id), signal))
+          } catch (e) {
+            if (e instanceof HttpError && e.status === 404) continue
+            if (e instanceof AiProviderError) throw e
+            throw new MealCatalogError(e)
+          }
+        }
       } else {
         parsed = parseAnalysis(await provider.analyze(jpeg.toString('base64'), signal, user.locale))
       }

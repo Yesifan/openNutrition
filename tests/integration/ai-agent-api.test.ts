@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import sharp from 'sharp'
+import { eq } from 'drizzle-orm'
+import { foods } from '@/db/schema'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { call, freshDb, signUp } from '../helpers'
 import { POST as analyze } from '@/app/api/v1/ai/analyze/route'
@@ -67,9 +69,9 @@ async function until(id: string, want: string) {
 const choice = (message: object, finishReason: 'tool_calls' | 'stop') =>
   new Response(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason: finishReason }] }))
 
-const askSearch = () => choice({
+const askSearch = (query = 'tofu') => choice({
   content: null,
-  tool_calls: [{ id: 'call-tofu', type: 'function', function: { name: 'searchFoods', arguments: JSON.stringify({ query: 'tofu' }) } }],
+  tool_calls: [{ id: 'call-tofu', type: 'function', function: { name: 'searchFoods', arguments: JSON.stringify({ query }) } }],
 }, 'tool_calls')
 
 const candidate = (name: string, foodId: string | null) => ({
@@ -205,6 +207,32 @@ describe('meal photo agent API compatibility', () => {
     expect(c.json.entries[0]).toMatchObject({ amount: 1, unit: 'serving', sourceKind: 'ai_photo', estimated: true, nutrients: { energy: 150 } })
     expect((await fetchAnalysis(a.id)).json.analysis.status).toBe('confirmed')
     expect((await call(confirm, 'POST', analysisPath(a.id) + '/confirm', { cookie: alice.cookie, params: { id: a.id }, body })).status).toBe(409)
+  })
+
+  it.each(['hidden', 'updated'] as const)('revalidates a selected catalog record whose state became %s after lookup', async (change) => {
+    const [fixture] = await upsertFoods(h.db, [food({ sourceId: 'buckwheat-race-' + change, name: 'Buckwheat, cooked', nutrients: { energy: 92 } })])
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body))
+      const result = body.messages.find((message: { role: string }) => message.role === 'tool')
+      if (!result) return askSearch('buckwheat cooked')
+      expect(JSON.parse(result.content).matches).toContainEqual(expect.objectContaining({ id: fixture.id, nutrients: expect.objectContaining({ energy: 92 }) }))
+      // The agent saw a valid match, but another operation changes the catalog before final selection.
+      if (change === 'hidden') await h.db.update(foods).set({ status: 'pending', createdBy: bob.id }).where(eq(foods.id, fixture.id))
+      else await h.db.update(foods).set({ nutrients: { energy: 116 } }).where(eq(foods.id, fixture.id))
+      return finalAnswer([candidate('buckwheat', fixture.id)])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const r = await submit()
+      expect(r.status).toBe(201)
+      expect(r.json.analysis.status).toBe('done')
+      const matched = r.json.analysis.result.candidates[0].matches
+      if (change === 'hidden') expect(matched).toEqual([])
+      else expect(matched).toEqual([expect.objectContaining({ id: fixture.id, nutrients: { energy: 116 } })])
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      await h.db.delete(foods).where(eq(foods.id, fixture.id))
+    }
   })
 
   it('answers 202 if catalogue lookup is still running, and the same analysis completes on the existing poll route', async () => {

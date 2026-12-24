@@ -33,6 +33,10 @@ function candidate(name: string, foodId: string | null) {
   return { name, label: name, searchTerms: [], estimatedGrams: 120, portionDescription: null, confidence: 'high', notes: null, foodId }
 }
 
+function unidentified(name = 'unknown dish', foodId: string | null = null) {
+  return { ...candidate(name, foodId), confidence: 'low' }
+}
+
 function toolCall(query: string, id = 'call_1') {
   return { id, type: 'function', function: { name: 'searchFoods', arguments: JSON.stringify({ query }) } }
 }
@@ -162,12 +166,59 @@ describe('meal photo catalog agent', () => {
   })
 
   it('does not trust a food id that was never obtained through a catalog tool response', async () => {
-    const complete = completeWith(done(candidate('cooked rice', riceId)))
+    const complete = completeWith(done(unidentified('cooked rice', riceId)))
     const search = searchWith()
     const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
     expect(search).not.toHaveBeenCalled()
     expect(result.selected.size).toBe(0)
     expect(result.analysis.foods).toHaveLength(1)
+  })
+
+  it('asks for a search when the model first skips an identifiable food, then accepts a genuine catalog hit', async () => {
+    const complete = completeWith(
+      done(candidate('cooked rice', null)),
+      calls(toolCall('rice', 'retry-search')),
+      done(candidate('cooked rice', riceId)),
+    )
+    const search = searchWith()
+    const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
+    expect(complete).toHaveBeenCalledTimes(3)
+    expect(search).toHaveBeenCalledTimes(1)
+    expect(search.mock.calls[0][0]).toBe('rice')
+    expect(hasSelection(result, riceId)).toBe(true)
+  })
+
+  it.each([
+    candidate('cooked rice', null),
+    { ...candidate('cooked rice', null), confidence: 'medium' },
+    { ...unidentified('possibly rice'), searchTerms: ['rice'] },
+  ])('rejects repeated missing searches for an identifiable food: %j', async (guess) => {
+    const complete = completeWith(done(guess), done(guess))
+    const search = searchWith()
+    await expect(runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)).rejects.toMatchObject({ kind: 'bad_response' })
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(search).not.toHaveBeenCalled()
+  })
+
+  it('accepts no match after a real search even when it finds zero hits', async () => {
+    const complete = completeWith(calls(toolCall('unavailable rice')), done(candidate('unavailable rice', null)))
+    const search = searchWith([], [])
+    const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(search).toHaveBeenCalledTimes(1)
+    expect(result.selected.size).toBe(0)
+  })
+
+  it('accepts a non-food image or honest low-confidence abstention without searching', async () => {
+    const noFood = { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ isFood: false, foods: [], uncertainties: [] }) } }] }
+    for (const response of [noFood, done(unidentified())]) {
+      const complete = completeWith(response)
+      const search = searchWith()
+      const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
+      expect(result.selected.size).toBe(0)
+      expect(search).not.toHaveBeenCalled()
+      expect(complete).toHaveBeenCalledTimes(1)
+    }
   })
 
   it.each([
@@ -177,7 +228,7 @@ describe('meal photo catalog agent', () => {
     JSON.stringify({ query: 'rice', extra: 'not in schema' }),
   ])('does not execute malformed search arguments: %s', async (argumentsText) => {
     const malformed = { id: 'bad', type: 'function', function: { name: 'searchFoods', arguments: argumentsText } }
-    const complete = completeWith(calls(malformed), done(candidate('unknown dish', null)))
+    const complete = completeWith(calls(malformed), done(unidentified()))
     const search = searchWith()
     const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
     expect(result.selected.size).toBe(0)
@@ -187,7 +238,7 @@ describe('meal photo catalog agent', () => {
 
   it('does not execute an unknown tool name', async () => {
     const unknown = { id: 'bad', type: 'function', function: { name: 'getFood', arguments: JSON.stringify({ query: 'rice' }) } }
-    const complete = completeWith(calls(unknown), done(candidate('unknown dish', null)))
+    const complete = completeWith(calls(unknown), done(unidentified()))
     const search = searchWith()
     const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
     expect(result.selected.size).toBe(0)

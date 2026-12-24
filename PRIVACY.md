@@ -12,8 +12,12 @@ This is the short version for people reading the code.
   phone.
 - **What leaves the server or phone, and only when you use it:** the barcode or search words of an
   online food lookup (Open Food Facts, optionally USDA); a meal photo, resized and without metadata,
-  if photo analysis is set up and you use it (with an outside provider only after you opt in); the
-  Android APK's update check against opennutrition.ch, without account data. Product pictures from
+  if photo analysis is set up and you use it (with an outside provider only after you opt in). In the
+  Yesifan fork, server meal-photo analysis with an OpenAI-compatible provider also sends the
+  relevant visible catalog search results (food names, IDs, source, brand, nutrition basis, serving
+  details and basic nutrient values) and example food names under the same consent. It does not
+  send diary records, account IDs or private review notes. The Android APK also checks for updates
+  against opennutrition.ch without account data. Product pictures from
   Open Food Facts load from their servers.
 - **Health data** (Apple Health, Health Connect) is only ever written, after you switch it on, and
   never read.

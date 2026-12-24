@@ -50,6 +50,16 @@ data. Never combine it with a public URL. On a server that already has accounts,
 Optional local AI: `docker compose --profile ai up -d`, pull a vision model (`gemma3:4b` runs on a plain CPU,
 about 1 to 3 minutes per photo), then pick it in Settings, AI meal photos. Details: [docs/ai-ollama.md](ai-ollama.md).
 
+**Catalog-aware meal photo analysis (Yesifan fork).** For the server-side `openai-compatible`
+provider, configure a vision model whose `/chat/completions` endpoint also supports native function
+tool calls. The model can iteratively search this user's visible catalog, using ingredient names
+and alternative terms rather than guessing a database match. When there is no suitable catalog
+record it leaves the item unmatched; random catalog example names only help it rephrase searches.
+The existing review and confirmation screen is unchanged, and no food reaches the diary until
+confirmed. The same photo consent covers the necessary catalog suggestions sent to that provider.
+The whole analysis still uses `AI_TIMEOUT_MS`; the agent also limits model rounds and tool calls.
+Nutrition-label and text analysis, and other providers, keep their existing behavior.
+
 ### More foods
 
 The seed is small on purpose (363 USDA Foundation foods, 14 supplement labels). For everyday use, download

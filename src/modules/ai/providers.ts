@@ -24,6 +24,8 @@ export interface VisionProvider {
    * a photo, or (kind 'text', with an empty image) a question that needs no picture at all
    */
   analyze(jpegBase64: string, signal: AbortSignal, locale?: string, task?: VisionTask): Promise<unknown>
+  /** Optional native chat-completions tool loop; only the server meal-photo service uses it. */
+  completeMeal?(messages: unknown[], tools: object[], signal: AbortSignal): Promise<Record<string, unknown>>
   ping(signal: AbortSignal): Promise<boolean>
   /** Like ping, but says what is wrong (a bad key, no credit, an unknown model). */
   diagnose?(signal: AbortSignal): Promise<AiErrorKind | null>
@@ -210,6 +212,18 @@ function openaiCompatible(c: AiConfig): VisionProvider {
       const choice = (r.choices as { message?: { content?: string } }[] | undefined)?.[0]
       if (!choice?.message?.content) throw new AiProviderError('bad_response', 'The provider returned no message')
       return choice.message.content
+    },
+    async completeMeal(messages, tools, signal) {
+      if (!base || !c.model) throw new AiProviderError('unavailable', 'The provider address and model must be set')
+      // Do not require structured output in tool-call turns: some compatible APIs support
+      // native tools but reject response_format combined with tools. The final JSON is
+      // validated by the server-side agent instead.
+      return post(`${base}/chat/completions`, {
+        model: c.model,
+        temperature: 0,
+        messages,
+        ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
+      }, signal, headers)
     },
     async ping(signal) {
       if (!base) return false

@@ -13,6 +13,12 @@ import Anthropic from '@anthropic-ai/sdk'
 import { jsonSchemaOutputFormat } from '@anthropic-ai/sdk/helpers/json-schema'
 import { config } from '@/server/config'
 import { analysisJsonSchema, promptFor } from './schema'
+import { runMealAgent, type MealContext } from './agent'
+import { AiProviderError, type AiErrorKind } from './errors'
+
+// Keep the existing provider error exports for callers.
+export { AI_ERROR_STATUS, AiProviderError, type AiErrorKind } from './errors'
+export type { MealContext } from './agent'
 
 export interface VisionProvider {
   id: string
@@ -33,25 +39,6 @@ export interface VisionTask {
   kind: 'label' | 'text'
   prompt: string
   schema: object
-}
-
-/**
- * Why an analysis failed, in words the app can translate (error.ai.* in the language files):
- * unavailable (not reachable), timeout, bad_response (an answer nobody can use), auth (the key is
- * wrong or was revoked), billing (no credit left), rate_limit, overloaded (the provider is busy or
- * down), too_large (the photo), refused (the model declined), model (no such model for this key).
- */
-export type AiErrorKind = 'unavailable' | 'timeout' | 'bad_response' | 'auth' | 'billing' | 'rate_limit' | 'overloaded' | 'too_large' | 'refused' | 'model'
-
-export const AI_ERROR_STATUS: Record<AiErrorKind, number> = { unavailable: 503, timeout: 504, bad_response: 502, auth: 502, billing: 502, rate_limit: 503, overloaded: 503, too_large: 413, refused: 422, model: 502 }
-
-export class AiProviderError extends Error {
-  constructor(
-    public kind: AiErrorKind,
-    message: string,
-  ) {
-    super(message)
-  }
 }
 
 async function send(url: string, body: unknown, signal: AbortSignal, headers: Record<string, string> = {}) {
@@ -187,7 +174,7 @@ function authHeaders(c: AiConfig): Record<string, string> {
   return /anthropic\.com/.test(c.baseUrl) ? { authorization: `Bearer ${c.apiKey}`, 'x-api-key': c.apiKey, 'anthropic-version': '2023-06-01' } : { authorization: `Bearer ${c.apiKey}` }
 }
 
-function openaiCompatible(c: AiConfig): VisionProvider {
+function openaiCompatible(c: AiConfig, mealContext?: MealContext): VisionProvider {
   const base = c.baseUrl.replace(/\/$/, '')
   const headers = authHeaders(c)
   return {
@@ -196,6 +183,23 @@ function openaiCompatible(c: AiConfig): VisionProvider {
     thirdParty: c.thirdParty,
     async analyze(img, signal, locale = 'en', task) {
       if (!base || !c.model) throw new AiProviderError('unavailable', 'The provider address and model must be set')
+      // The server creates a fresh provider with a per-analysis context. Default analyze
+      // remains the same interface and returns the original analysis JSON; only a contextual
+      // meal photo can access the scoped catalog search. Explicit label/text tasks do not.
+      if (!task && img && mealContext) {
+        const result = await runMealAgent(
+          (messages, tools, s) => post(`${base}/chat/completions`, {
+            model: c.model,
+            temperature: 0,
+            messages,
+            // Some compatible APIs reject response_format together with native tools.
+            ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
+          }, s, headers),
+          mealContext.searchFoods, img, locale, signal,
+        )
+        mealContext.onSelected(result.selected)
+        return JSON.stringify(result.analysis)
+      }
       const r = await post(
         `${base}/chat/completions`,
         {
@@ -371,9 +375,9 @@ export function claudeCode(c: AiConfig): VisionProvider {
  * The provider for this person: Claude Code when they are the one who signed it in on this
  * server, or one of the accounts that person ticked as their own; otherwise the server's provider.
  */
-export function providerFor(c: AiConfig, userId: string): VisionProvider | null {
+export function providerFor(c: AiConfig, userId: string, mealContext?: MealContext): VisionProvider | null {
   if (userId && usesClaudeCode(c, userId)) return claudeCode(c)
-  return visionProvider(c)
+  return visionProvider(c, mealContext)
 }
 
 /** Without an owner the list counts for nothing: it is that person's list of their accounts. */
@@ -414,12 +418,12 @@ function mock(): VisionProvider {
   }
 }
 
-export function visionProvider(c: AiConfig = envAiConfig()): VisionProvider | null {
+export function visionProvider(c: AiConfig = envAiConfig(), mealContext?: MealContext): VisionProvider | null {
   switch (c.provider) {
     case 'ollama':
       return ollama(c)
     case 'openai-compatible':
-      return openaiCompatible(c)
+      return openaiCompatible(c, mealContext)
     case 'anthropic':
       return anthropic(c)
     case 'mock':

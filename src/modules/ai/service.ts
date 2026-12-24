@@ -13,11 +13,13 @@ import { config } from '@/server/config'
 import { HttpError, notFound } from '@/server/http'
 import type { User } from '@/server/session'
 import { addEntry, entryDto } from '../diary/service'
-import { foodDto, searchFoods, type Food } from '../foods/service'
+import { foodDto, getFood, searchFoods, type Food } from '../foods/service'
 import { processMealPhoto } from './image'
+import { MealCatalogError, withAbort } from './agent'
+import { searchMealCatalog } from './catalog-search'
 import { AI_ERROR_STATUS, AiProviderError, providerFor } from './providers'
 import { loadAiConfig } from './settings'
-import { parseAnalysis, type AiCandidate } from './schema'
+import { parseAnalysis, type AiAnalysis, type AiCandidate } from './schema'
 
 export type Analysis = typeof aiAnalyses.$inferSelect
 
@@ -190,7 +192,13 @@ function dedupe(foods: AiCandidate[]): AiCandidate[] {
  * polls `GET /api/v1/ai/analyses/{id}`, which shows status "pending" until then.
  */
 export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: { wait?: number; onLate?: (a: Analysis) => void } = {}) {
-  const provider = providerFor((await loadAiConfig(db)).cfg, user.id)
+  // Context belongs to this analysis alone. Neither the provider nor the tool has a global
+  // database/user context, and other analyze() callers still get their original behavior.
+  let agentSelection: Map<string, Food> | undefined
+  const provider = providerFor((await loadAiConfig(db)).cfg, user.id, {
+    searchFoods: (query, signal) => searchMealCatalog(db, user.id, query, signal),
+    onSelected: (result) => { agentSelection = result },
+  })
   if (!provider) throw new HttpError(503, 'ai_disabled', 'Photo analysis is not set up on this server. Add the foods manually.')
   if (provider.thirdParty && !user.settings.aiPhotoConsent)
     throw new HttpError(412, 'consent_required', 'This server sends photos to an external AI provider. Confirm in Settings before using photo analysis.')
@@ -214,10 +222,32 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
 
   running.set(id, cancel)
   const job = (async () => {
-    let parsed
+    let parsed: AiAnalysis
+    let selected: Map<string, Food> | undefined
+    const matchFailure = async (e: unknown) => {
+      // The catalogue failed us, not the model: still a finished, failed analysis, not a stuck one.
+      const [row] = await db.update(aiAnalyses).set({ status: 'failed', error: 'Could not look up the foods' }).where(and(eq(aiAnalyses.id, id), eq(aiAnalyses.status, 'pending'))).returning()
+      console.error('photo matching:', (e as Error).message)
+      return { row, error: new HttpError(500, 'internal', 'Something went wrong', { analysisId: id }) }
+    }
     try {
       parsed = parseAnalysis(await provider.analyze(jpeg.toString('base64'), signal, user.locale))
+      if (agentSelection) {
+        selected = new Map()
+        // Recheck visibility and current metadata before building the existing match DTO.
+        // A selected catalog record may have been removed or moderated during the model turn.
+        for (const [name, food] of agentSelection) {
+          try {
+            selected.set(name, await withAbort(() => getFood(db, user.id, food.id), signal))
+          } catch (e) {
+            if (e instanceof HttpError && e.status === 404) continue
+            if (e instanceof AiProviderError) throw e
+            throw new MealCatalogError(e)
+          }
+        }
+      }
     } catch (e) {
+      if (e instanceof MealCatalogError) return matchFailure(e)
       const message = e instanceof AiProviderError ? e.message : (e as Error).message
       const code = e instanceof AiProviderError ? `ai_${e.kind}` : 'ai_bad_response'
       // the code goes in front of the stored text, so a later poll can still say what happened
@@ -227,12 +257,15 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
     }
     const candidates: CandidateWithMatches[] = []
     try {
-      for (const c of dedupe(parsed.foods)) candidates.push({ ...c, matches: (await matchCandidate(db, user.id, c)).map((f) => matchDto(foodDto(f))) })
+      for (const c of dedupe(parsed.foods)) {
+        // The old clients preselect matches[0]. For an agent answer, only its validated catalog
+        // selection is offered; an abstention or unknown ID must never trigger a fuzzy guess.
+        const chosen = selected?.get(c.name)
+        const matches = selected ? (chosen ? [chosen] : []) : await matchCandidate(db, user.id, c)
+        candidates.push({ ...c, matches: matches.map(f => matchDto(foodDto(f))) })
+      }
     } catch (e) {
-      // the catalogue failed us, not the model: still a finished, failed analysis, not a stuck one
-      const [row] = await db.update(aiAnalyses).set({ status: 'failed', error: 'Could not look up the foods' }).where(and(eq(aiAnalyses.id, id), eq(aiAnalyses.status, 'pending'))).returning()
-      console.error('photo matching:', (e as Error).message)
-      return { row, error: new HttpError(500, 'internal', 'Something went wrong', { analysisId: id }) }
+      return matchFailure(e)
     }
     const result = { isFood: parsed.isFood, uncertainties: parsed.uncertainties, candidates }
     // a user who discarded it while it was running keeps it discarded

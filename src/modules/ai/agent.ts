@@ -2,7 +2,7 @@
 // the caller must still confirm the old CandidateWithMatches response before anything is logged.
 import { z } from 'zod'
 import type { Food } from '../foods/service'
-import { AiProviderError } from './providers'
+import { AiProviderError } from './errors'
 import { analysisJsonSchema, analysisSchema, candidateSchema, promptFor, type AiAnalysis } from './schema'
 
 export const MAX_ROUNDS = 8
@@ -13,6 +13,12 @@ const MAX_EXAMPLES = 3
 
 type Completion = (messages: unknown[], tools: object[], signal: AbortSignal) => Promise<Record<string, unknown>>
 type Search = (query: string, signal: AbortSignal) => Promise<{ matches: Food[]; examples: Food[] }>
+
+/** Passed only to a freshly constructed server provider for one meal photo, never shared. */
+export interface MealContext {
+  searchFoods: Search
+  onSelected: (selected: Map<string, Food>) => void
+}
 
 const tools = [{
   type: 'function',

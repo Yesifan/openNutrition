@@ -43,15 +43,15 @@ const setWait = (ms: string) => {
   vi.stubEnv('AI_INLINE_WAIT_MS', ms)
   resetConfig()
 }
-const form = () => {
+const form = (image = jpeg) => {
   const f = new FormData()
-  f.append('photo', new File([new Uint8Array(jpeg)], 'meal.jpg', { type: 'image/jpeg' }))
+  f.append('photo', new File([new Uint8Array(image)], 'meal.jpg', { type: 'image/jpeg' }))
   return f
 }
 
 const endpoint = '/api/v1/ai/analyze'
 const analysisPath = (id: string) => '/api/v1/ai/analyses/' + id
-const submit = (cookie = alice.cookie) => call(analyze, 'POST', endpoint, { cookie, body: form() })
+const submit = (cookie = alice.cookie, image = jpeg) => call(analyze, 'POST', endpoint, { cookie, body: form(image) })
 const fetchAnalysis = (id: string, cookie = alice.cookie) =>
   call(getAnalysis, 'GET', analysisPath(id), { cookie, params: { id } })
 
@@ -232,6 +232,55 @@ describe('meal photo agent API compatibility', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2)
     } finally {
       await h.db.delete(foods).where(eq(foods.id, fixture.id))
+    }
+  })
+
+  it('isolates concurrent photo agents and their selected IDs to each user’s visible catalogue', async () => {
+    const [first, second] = await upsertFoods(h.db, [
+      food({ sourceId: 'private-quinoa-first', name: 'Quinoa, cooked, private Alice', nutrients: { energy: 120 } }),
+      food({ sourceId: 'private-quinoa-second', name: 'Quinoa, cooked, private Bob', nutrients: { energy: 180 } }),
+    ])
+    const alternateJpeg = await sharp({ create: { width: 320, height: 160, channels: 3, background: '#4783a7' } }).jpeg().toBuffer()
+    let arrived = 0
+    try {
+      await h.db.update(foods).set({ status: 'pending', createdBy: alice.id }).where(eq(foods.id, first.id))
+      await h.db.update(foods).set({ status: 'pending', createdBy: bob.id }).where(eq(foods.id, second.id))
+      expect((await call(patchMe, 'PATCH', '/api/v1/me', { cookie: bob.cookie, body: { settings: { aiPhotoConsent: true } } })).status).toBe(200)
+
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body))
+        // Distinct synthetic image dimensions identify the original request even when the
+        // two independently running agents issue exactly the same catalog query.
+        const imageUrl = body.messages[0].content.find((part: { type: string }) => part.type === 'image_url').image_url.url
+        const meta = await sharp(Buffer.from(imageUrl.split(',')[1], 'base64')).metadata()
+        expect([160, 240]).toContain(meta.height)
+        const [own, other] = meta.height === 240 ? [first, second] : [second, first]
+        const result = body.messages.find((message: { role: string }) => message.role === 'tool')
+        if (!result) return askSearch('quinoa cooked')
+        // Both agents must reach final selection before either can finish.
+        arrived++
+        await vi.waitFor(() => expect(arrived).toBe(2), { timeout: 5000 })
+        const ids = JSON.parse(result.content).matches.map((match: { id: string }) => match.id)
+        expect(ids).toContain(own.id)
+        expect(ids).not.toContain(other.id)
+        return finalAnswer([candidate('quinoa', own.id), candidate('unknown accompaniment', other.id)])
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const [a, b] = await Promise.all([submit(alice.cookie), submit(bob.cookie, alternateJpeg)])
+      expect(a.status).toBe(201)
+      expect(b.status).toBe(201)
+      expect(arrived).toBe(2)
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+      expect(a.json.analysis.result.candidates[0].matches).toEqual([expect.objectContaining({ id: first.id })])
+      expect(b.json.analysis.result.candidates[0].matches).toEqual([expect.objectContaining({ id: second.id })])
+      expect(a.json.analysis.result.candidates[1].matches).toEqual([])
+      expect(b.json.analysis.result.candidates[1].matches).toEqual([])
+      expect((await fetchAnalysis(a.json.analysis.id, bob.cookie)).status).toBe(404)
+      expect((await fetchAnalysis(b.json.analysis.id, alice.cookie)).status).toBe(404)
+    } finally {
+      await call(patchMe, 'PATCH', '/api/v1/me', { cookie: bob.cookie, body: { settings: { aiPhotoConsent: false } } })
+      await h.db.delete(foods).where(eq(foods.id, first.id))
+      await h.db.delete(foods).where(eq(foods.id, second.id))
     }
   })
 

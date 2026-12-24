@@ -15,7 +15,7 @@ import type { User } from '@/server/session'
 import { addEntry, entryDto } from '../diary/service'
 import { foodDto, getFood, searchFoods, type Food } from '../foods/service'
 import { processMealPhoto } from './image'
-import { MealCatalogError, runMealAgent, withAbort } from './agent'
+import { MealCatalogError, withAbort } from './agent'
 import { searchMealCatalog } from './catalog-search'
 import { AI_ERROR_STATUS, AiProviderError, providerFor } from './providers'
 import { loadAiConfig } from './settings'
@@ -192,7 +192,13 @@ function dedupe(foods: AiCandidate[]): AiCandidate[] {
  * polls `GET /api/v1/ai/analyses/{id}`, which shows status "pending" until then.
  */
 export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: { wait?: number; onLate?: (a: Analysis) => void } = {}) {
-  const provider = providerFor((await loadAiConfig(db)).cfg, user.id)
+  // Context belongs to this analysis alone. Neither the provider nor the tool has a global
+  // database/user context, and other analyze() callers still get their original behavior.
+  let agentSelection: Map<string, Food> | undefined
+  const provider = providerFor((await loadAiConfig(db)).cfg, user.id, {
+    searchFoods: (query, signal) => searchMealCatalog(db, user.id, query, signal),
+    onSelected: (result) => { agentSelection = result },
+  })
   if (!provider) throw new HttpError(503, 'ai_disabled', 'Photo analysis is not set up on this server. Add the foods manually.')
   if (provider.thirdParty && !user.settings.aiPhotoConsent)
     throw new HttpError(412, 'consent_required', 'This server sends photos to an external AI provider. Confirm in Settings before using photo analysis.')
@@ -225,13 +231,12 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
       return { row, error: new HttpError(500, 'internal', 'Something went wrong', { analysisId: id }) }
     }
     try {
-      if (provider.completeMeal) {
-        const result = await runMealAgent(provider.completeMeal.bind(provider), (q, s) => searchMealCatalog(db, user.id, q, s), jpeg.toString('base64'), user.locale, signal)
-        parsed = result.analysis
+      parsed = parseAnalysis(await provider.analyze(jpeg.toString('base64'), signal, user.locale))
+      if (agentSelection) {
         selected = new Map()
         // Recheck visibility and current metadata before building the existing match DTO.
         // A selected catalog record may have been removed or moderated during the model turn.
-        for (const [name, food] of result.selected) {
+        for (const [name, food] of agentSelection) {
           try {
             selected.set(name, await withAbort(() => getFood(db, user.id, food.id), signal))
           } catch (e) {
@@ -240,8 +245,6 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
             throw new MealCatalogError(e)
           }
         }
-      } else {
-        parsed = parseAnalysis(await provider.analyze(jpeg.toString('base64'), signal, user.locale))
       }
     } catch (e) {
       if (e instanceof MealCatalogError) return matchFailure(e)

@@ -54,10 +54,15 @@ about 1 to 3 minutes per photo), then pick it in Settings, AI meal photos. Detai
 provider, configure a vision model whose `/chat/completions` endpoint also supports native function
 tool calls. The model can iteratively search this user's visible catalog, using ingredient names
 and alternative terms rather than guessing a database match. When there is no suitable catalog
-record it leaves the item unmatched; random catalog example names only help it rephrase searches.
+record it leaves the item unmatched. Similar foods and ingredient combinations are supported;
+menu and order-receipt photos can also provide dish information.
 The existing review and confirmation screen is unchanged, and no food reaches the diary until
 confirmed. The same photo consent covers the necessary catalog suggestions sent to that provider.
-The whole analysis still uses `AI_TIMEOUT_MS`; the agent also limits model rounds and tool calls.
+The whole analysis still uses `AI_TIMEOUT_MS`. Set `AI_AGENT_MAX_ROUNDS` (default 10, minimum 2)
+to bound model requests, including a final no-tool round; up to three independent correction
+requests may follow. Parallel search calls reuse the usual scoped catalog search and a per-analysis
+cache. Enable `AI_AGENT_DEBUG=true` to log search terms, hit counts, timing and validation errors;
+leave it off if these details should not be retained in server logs.
 Nutrition-label and text analysis, and other providers, keep their existing behavior.
 
 ### More foods

@@ -4,7 +4,6 @@ import type { Food } from '@/modules/foods/service'
 
 const riceId = 'a0000000-0000-4000-8000-000000000001'
 const porkId = 'a0000000-0000-4000-8000-000000000002'
-const exampleId = 'a0000000-0000-4000-8000-000000000003'
 const unknownId = 'a0000000-0000-4000-8000-000000000004'
 
 function food(id: string, name: string, source: Food['source'] = 'usda', over: Partial<Food> = {}): Food {
@@ -27,7 +26,6 @@ const pork = food(porkId, 'Pork, ground, cooked', 'user', {
   searchText: 'private-search-vector',
   ingredientsText: 'not-needed-ingredients',
 })
-const unrelated = food(exampleId, 'Plain yogurt')
 
 function candidate(name: string, foodId: string | null) {
   return { name, label: name, searchTerms: [], estimatedGrams: 120, portionDescription: null, confidence: 'high', notes: null, foodId }
@@ -54,8 +52,8 @@ function completeWith(...responses: Record<string, unknown>[]) {
   })
 }
 
-function searchWith(matches: Food[] = [rice], examples: Food[] = []) {
-  return vi.fn(async (_query: string, _signal: AbortSignal) => ({ matches, examples }))
+function searchWith(matches: Food[] = [rice]) {
+  return vi.fn(async (_query: string, _signal: AbortSignal) => ({ matches }))
 }
 function toolMessages(messages: unknown[]) {
   return (messages as { role?: string; tool_call_id?: string; content?: unknown }[]).filter((m) => m.role === 'tool')
@@ -92,9 +90,9 @@ describe('meal photo catalog agent', () => {
       done(candidate('ground pork cooked', porkId), candidate('rice cooked', riceId)),
     )
     const search = vi.fn(async (query: string, _signal: AbortSignal) => {
-      if (query === 'pepper pork stir fry') return { matches: [], examples: [unrelated] }
-      if (query === 'ground pork cooked') return { matches: [pork], examples: [] }
-      return { matches: [rice], examples: [] }
+      if (query === 'pepper pork stir fry') return { matches: [] }
+      if (query === 'ground pork cooked') return { matches: [pork] }
+      return { matches: [rice] }
     })
     const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
     expect(search.mock.calls.map(([query]) => query)).toEqual(['pepper pork stir fry', 'ground pork cooked', 'rice cooked'])
@@ -148,30 +146,16 @@ describe('meal photo catalog agent', () => {
     expect(cancelled).toHaveBeenCalledTimes(1)
   })
 
-  it('sends random examples separately as hints and never selects them or unreturned ids', async () => {
+  it('returns no example hints and corrects invalid or unreturned IDs without tools', async () => {
     const complete = completeWith(calls(toolCall('unknown dish')), done(
-      candidate('unknown dish', exampleId),
-      candidate('something else', unknownId),
-      candidate('not sure', null),
-      candidate('invalid format', 'not-a-uuid'),
-    ))
-    const result = await runMealAgent(complete, searchWith([], [unrelated]), 'QUJD', 'en', new AbortController().signal)
-    const toolResult = JSON.parse(String(toolMessages(complete.mock.calls[1][0])[0].content))
-    expect(toolResult.matches).toEqual([])
-    expect(JSON.stringify(toolResult.examples)).toContain('Plain yogurt')
-    expect(JSON.stringify(toolResult.examples)).not.toContain(exampleId)
+      candidate('unknown dish', unknownId), candidate('invalid format', 'not-a-uuid'),
+    ), done(candidate('unknown dish', null), candidate('invalid format', null)))
+    const result = await runMealAgent(complete, searchWith([]), 'QUJD', 'en', new AbortController().signal)
+    expect(JSON.parse(String(toolMessages(complete.mock.calls[1][0])[0].content))).toEqual({ matches: [] })
+    expect(complete.mock.calls[2][1]).toEqual([])
+    expect(JSON.stringify(complete.mock.calls[2][0].at(-1))).toContain('foods[0].foodId')
     expect(result.selected.size).toBe(0)
-    expect(result.analysis.foods).toHaveLength(4)
-    expect(result.analysis.foods.every((f) => !('foodId' in f))).toBe(true)
-  })
-
-  it('does not trust a food id that was never obtained through a catalog tool response', async () => {
-    const complete = completeWith(done(unidentified('cooked rice', riceId)))
-    const search = searchWith()
-    const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
-    expect(search).not.toHaveBeenCalled()
-    expect(result.selected.size).toBe(0)
-    expect(result.analysis.foods).toHaveLength(1)
+    expect(result.analysis.foods).toHaveLength(2)
   })
 
   it('asks for a search when the model first skips an identifiable food, then accepts a genuine catalog hit', async () => {
@@ -193,16 +177,16 @@ describe('meal photo catalog agent', () => {
     { ...candidate('cooked rice', null), confidence: 'medium' },
     { ...unidentified('possibly rice'), searchTerms: ['rice'] },
   ])('rejects repeated missing searches for an identifiable food: %j', async (guess) => {
-    const complete = completeWith(done(guess), done(guess))
+    const complete = vi.fn(async () => done(guess))
     const search = searchWith()
     await expect(runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)).rejects.toMatchObject({ kind: 'bad_response' })
-    expect(complete).toHaveBeenCalledTimes(2)
+    expect(complete).toHaveBeenCalledTimes(13)
     expect(search).not.toHaveBeenCalled()
   })
 
   it('accepts no match after a real search even when it finds zero hits', async () => {
     const complete = completeWith(calls(toolCall('unavailable rice')), done(candidate('unavailable rice', null)))
-    const search = searchWith([], [])
+    const search = searchWith([])
     const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
     expect(complete).toHaveBeenCalledTimes(2)
     expect(search).toHaveBeenCalledTimes(1)
@@ -258,11 +242,11 @@ describe('meal photo catalog agent', () => {
       const search = searchWith()
       await expect(runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)).rejects.toBeDefined()
       expect(search).not.toHaveBeenCalled()
-      expect(complete.mock.calls.length).toBeLessThanOrEqual(2)
+      expect(complete.mock.calls.length).toBeLessThanOrEqual(4)
     }
   })
 
-  it('allows one correction when the final JSON is malformed', async () => {
+  it('allows a correction when the final JSON is malformed', async () => {
     const complete = completeWith(
       calls(toolCall('rice')),
       { choices: [{ message: { content: '{' } }] },
@@ -287,24 +271,63 @@ describe('meal photo catalog agent', () => {
     expect(hasSelection(result, riceId)).toBe(true)
   })
 
-  it('limits an endlessly searching model instead of spinning', async () => {
-    let count = 0
-    const complete = vi.fn(async () => {
-      count++
-      if (count > 30) throw new Error('test guard: exceeded model call budget')
-      return calls(toolCall('food ' + count, 'call_' + count))
-    })
-    const search = searchWith([], [])
-    await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal).catch(() => undefined)
-    expect(complete.mock.calls.length).toBeLessThanOrEqual(9)
-    expect(search.mock.calls.length).toBeLessThanOrEqual(18)
+  it('keeps transient round reminders out of history and reserves the final no-tool round', async () => {
+    const complete = completeWith(calls(toolCall('rice', 'first')), calls(toolCall('pork', 'second')), done(candidate('rice', riceId)))
+    await runMealAgent(complete, searchWith(), 'QUJD', 'en', new AbortController().signal, { maxRounds: 3 })
+    expect(complete.mock.calls.map(([, tools]) => tools.length)).toEqual([1, 1, 0])
+    for (let i = 0; i < 3; i++) {
+      const messages = complete.mock.calls[i][0]
+      expect(JSON.stringify(messages.at(-1))).toContain(`Current round: ${i + 1}/3`)
+      expect(JSON.stringify(messages.slice(0, -1))).not.toContain('Current round:')
+      if (i) expect(messages.slice(0, -3)).toEqual(complete.mock.calls[i - 1][0].slice(0, -1))
+    }
+    expect(JSON.stringify(complete.mock.calls[2][0].at(-1))).toContain('must return the final JSON')
   })
 
-  it('limits a very large batch of tool calls in one model reply', async () => {
-    const complete = completeWith(calls(...Array.from({ length: 80 }, (_, i) => toolCall('food ' + i, 'call_' + i))), done(candidate('unknown dish', null)))
-    const search = searchWith([], [])
-    await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal).catch(() => undefined)
-    expect(search.mock.calls.length).toBeLessThanOrEqual(18)
+  it('supports more than 18 tool calls, deduplicates concurrent queries, and preserves their IDs', async () => {
+    const batch = Array.from({ length: 24 }, (_, i) => toolCall(i < 2 ? 'rice' : 'food ' + i, 'call_' + i))
+    let concurrent = 0, peak = 0
+    const search = vi.fn(async () => {
+      peak = Math.max(peak, ++concurrent)
+      await new Promise(resolve => setTimeout(resolve, 1))
+      concurrent--
+      return { matches: [rice] }
+    })
+    const complete = completeWith(calls(...batch), done(candidate('rice', riceId)))
+    await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal)
+    expect(search).toHaveBeenCalledTimes(23)
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(4)
+    expect(toolMessages(complete.mock.calls[1][0]).map(m => m.tool_call_id)).toEqual(batch.map(c => c.id))
+  })
+
+  it('allows three extra corrections independent of the analysis budget, including ignored final tool restrictions', async () => {
+    const complete = completeWith(
+      calls(toolCall('rice', 'initial')),
+      calls(toolCall('ignored', 'forbidden')),
+      { choices: [{ message: { content: '{' } }] },
+      done(candidate('rice', unknownId)),
+      done(candidate('rice', riceId)),
+    )
+    const search = searchWith()
+    const result = await runMealAgent(complete, search, 'QUJD', 'en', new AbortController().signal, { maxRounds: 2 })
+    expect(hasSelection(result, riceId)).toBe(true)
+    expect(complete.mock.calls.map(([, tools]) => tools.length)).toEqual([1, 0, 0, 0, 0])
+    expect(search).toHaveBeenCalledTimes(1)
+    for (const [messages] of complete.mock.calls.slice(2)) {
+      expect(JSON.stringify(messages.slice(0, -1))).not.toContain('Final result correction')
+      expect(JSON.stringify(messages.slice(0, -1))).not.toContain('forbidden')
+    }
+    expect(JSON.stringify(complete.mock.calls[4][0].at(-1))).toContain('foods[0].foodId')
+  })
+
+  it('includes menu, similar food, and ingredient-combination instructions in the stable prompt', async () => {
+    const complete = completeWith(calls(toolCall('ground pork'), toolCall('green pepper', 'pepper')), done(candidate('ground pork', porkId)))
+    await runMealAgent(complete, searchWith([pork]), 'QUJD', 'en', new AbortController().signal)
+    const base = JSON.stringify(complete.mock.calls[0][0][0])
+    expect(base).toContain('menu, order receipt')
+    expect(base).toContain('nutritionally reasonable similar')
+    expect(base).toContain('cooking oil')
   })
 
   it('does not call the model when already cancelled', async () => {
@@ -323,7 +346,7 @@ describe('meal photo catalog agent', () => {
     const search = vi.fn(async (_query: string, signal: AbortSignal) => {
       expect(signal).toBe(abort.signal)
       abort.abort()
-      return { matches: [rice], examples: [] }
+      return { matches: [rice] }
     })
     await expect(runMealAgent(complete, search, 'QUJD', 'en', abort.signal)).rejects.toMatchObject({ kind: 'timeout' })
     expect(search).toHaveBeenCalledTimes(1)

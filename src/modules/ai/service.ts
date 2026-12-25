@@ -16,7 +16,6 @@ import { addEntry, entryDto } from '../diary/service'
 import { foodDto, getFood, searchFoods, type Food } from '../foods/service'
 import { processMealPhoto } from './image'
 import { MealCatalogError, withAbort } from './agent'
-import { searchMealCatalog } from './catalog-search'
 import { AI_ERROR_STATUS, AiProviderError, providerFor } from './providers'
 import { loadAiConfig } from './settings'
 import { parseAnalysis, type AiAnalysis, type AiCandidate } from './schema'
@@ -194,9 +193,20 @@ function dedupe(foods: AiCandidate[]): AiCandidate[] {
 export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: { wait?: number; onLate?: (a: Analysis) => void } = {}) {
   // Context belongs to this analysis alone. Neither the provider nor the tool has a global
   // database/user context, and other analyze() callers still get their original behavior.
+  const id = crypto.randomUUID()
   let agentSelection: Map<string, Food> | undefined
   const provider = providerFor((await loadAiConfig(db)).cfg, user.id, {
-    searchFoods: (query, signal) => searchMealCatalog(db, user.id, query, signal),
+    searchFoods: async (query) => {
+      // The agent owns cancellation; the DB driver cannot interrupt an individual read.
+      const result = await searchFoods(db, user.id, {
+        q: query, page: 1, pageSize: 8, sort: 'relevance', complete: false, mine: false, source: undefined, hasBarcode: undefined,
+      }, user.locale)
+      return { matches: result.items }
+    },
+    options: {
+      maxRounds: config().AI_AGENT_MAX_ROUNDS,
+      debug: config().AI_AGENT_DEBUG ? (event) => console.debug('meal agent:', { analysisId: id, ...event }) : undefined,
+    },
     onSelected: (result) => { agentSelection = result },
   })
   if (!provider) throw new HttpError(503, 'ai_disabled', 'Photo analysis is not set up on this server. Add the foods manually.')
@@ -205,7 +215,6 @@ export async function analyzeMealPhoto(db: Db, user: User, file: Buffer, opts: {
   await purgeExpiredPhotos(db).catch(() => {})
 
   const jpeg = await processMealPhoto(file, config().MAX_UPLOAD_MB * 1048576)
-  const id = crypto.randomUUID()
   const cancel = new AbortController()
   const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(timeoutFor(provider.id))])
   const retention = user.settings.photoRetentionDays

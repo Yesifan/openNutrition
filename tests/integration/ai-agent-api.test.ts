@@ -12,16 +12,15 @@ import { DELETE as discard, GET as getAnalysis } from '@/app/api/v1/ai/analyses/
 import { POST as confirm } from '@/app/api/v1/ai/analyses/[id]/confirm/route'
 import { GET as day } from '@/app/api/v1/diary/[date]/route'
 import { PATCH as patchMe } from '@/app/api/v1/me/route'
-import { getFood, upsertFoods } from '@/modules/foods/service'
-import { searchMealCatalog } from '@/modules/ai/catalog-search'
+import { getFood, searchFoods, upsertFoods } from '@/modules/foods/service'
 import { visionProvider } from '@/modules/ai/providers'
 import type { NormalizedFood } from '@/modules/sources/types'
 import { resetConfig } from '@/server/config'
 import { resetRateLimits } from '@/server/ratelimit'
 
-vi.mock('@/modules/ai/catalog-search', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/modules/ai/catalog-search')>()
-  return { ...original, searchMealCatalog: vi.fn(original.searchMealCatalog) }
+vi.mock('@/modules/foods/service', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/modules/foods/service')>()
+  return { ...original, searchFoods: vi.fn(original.searchFoods) }
 })
 
 let h: Awaited<ReturnType<typeof freshDb>>
@@ -95,7 +94,7 @@ function mockModel(foods: ReturnType<typeof candidate>[]) {
     const payload = JSON.parse(result.content)
     expect(payload.matches.map((match: { id: string }) => match.id)).toContain(tofuId)
     expect(payload.matches.map((match: { id: string }) => match.id)).not.toContain(bananaId)
-    return finalAnswer(foods)
+    return finalAnswer(body.tools ? foods : foods.map(f => ({ ...f, foodId: f.foodId === tofuId ? tofuId : null })))
   })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
@@ -209,6 +208,43 @@ describe('meal photo agent API compatibility', () => {
     expect((await call(confirm, 'POST', analysisPath(a.id) + '/confirm', { cookie: alice.cookie, params: { id: a.id }, body })).status).toBe(409)
   })
 
+  it('returns ingredient combinations via the unchanged DTO after multiple searches in one round', async () => {
+    vi.stubEnv('AI_AGENT_MAX_ROUNDS', '2')
+    resetConfig()
+    const ingredients = await upsertFoods(h.db, [
+      food({ sourceId: 'agent-pork', name: 'Pork, cooked', nutrients: { energy: 200 } }),
+      food({ sourceId: 'agent-pepper', name: 'Green pepper', nutrients: { energy: 20 } }),
+      food({ sourceId: 'agent-oil', name: 'Vegetable oil', nutrients: { energy: 900 } }),
+    ])
+    const queries = ['pork cooked', 'green pepper', 'vegetable oil']
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body))
+      const results = body.messages.filter((m: { role: string }) => m.role === 'tool')
+      if (!results.length) {
+        expect(body.messages.at(-1).content).toContain('1/2')
+        return choice({ content: null, tool_calls: queries.map((query, i) => ({
+          id: 'ingredient-' + i, type: 'function', function: { name: 'searchFoods', arguments: JSON.stringify({ query }) },
+        })) }, 'tool_calls')
+      }
+      expect(body).not.toHaveProperty('tools')
+      expect(body.messages.at(-1).content).toContain('2/2')
+      for (let i = 0; i < queries.length; i++) {
+        expect(results[i].tool_call_id).toBe('ingredient-' + i)
+        expect(JSON.parse(results[i].content).matches).toContainEqual(expect.objectContaining({ id: ingredients[i].id }))
+      }
+      return finalAnswer(queries.map((name, i) => candidate(name, ingredients[i].id)))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const r = await submit()
+      expect(r.status).toBe(201)
+      expect(r.json.analysis.result.candidates.map((c: { matches: { id: string }[] }) => c.matches[0].id)).toEqual(ingredients.map(f => f.id))
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      for (const f of ingredients) await h.db.delete(foods).where(eq(foods.id, f.id))
+    }
+  })
+
   it.each(['hidden', 'updated'] as const)('revalidates a selected catalog record whose state became %s after lookup', async (change) => {
     const [fixture] = await upsertFoods(h.db, [food({ sourceId: 'buckwheat-race-' + change, name: 'Buckwheat, cooked', nutrients: { energy: 92 } })])
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
@@ -257,6 +293,7 @@ describe('meal photo agent API compatibility', () => {
         const [own, other] = meta.height === 240 ? [first, second] : [second, first]
         const result = body.messages.find((message: { role: string }) => message.role === 'tool')
         if (!result) return askSearch('quinoa cooked')
+        if (!body.tools) return finalAnswer([candidate('quinoa', own.id), candidate('unknown accompaniment', null)])
         // Both agents must reach final selection before either can finish.
         arrived++
         await vi.waitFor(() => expect(arrived).toBe(2), { timeout: 5000 })
@@ -270,7 +307,7 @@ describe('meal photo agent API compatibility', () => {
       expect(a.status).toBe(201)
       expect(b.status).toBe(201)
       expect(arrived).toBe(2)
-      expect(fetchMock).toHaveBeenCalledTimes(4)
+      expect(fetchMock).toHaveBeenCalledTimes(6)
       expect(a.json.analysis.result.candidates[0].matches).toEqual([expect.objectContaining({ id: first.id })])
       expect(b.json.analysis.result.candidates[0].matches).toEqual([expect.objectContaining({ id: second.id })])
       expect(a.json.analysis.result.candidates[1].matches).toEqual([])
@@ -289,10 +326,10 @@ describe('meal photo agent API compatibility', () => {
     const realTofu = await getFood(h.db, alice.id, tofuId)
     let release!: () => void
     const hold = new Promise<void>((resolve) => { release = resolve })
-    const lookup = vi.mocked(searchMealCatalog)
+    const lookup = vi.mocked(searchFoods)
     lookup.mockImplementationOnce(async () => {
       await hold
-      return { matches: [realTofu], examples: [] }
+      return { items: [realTofu], hasMore: false }
     })
     mockModel([candidate('tofu', tofuId)])
     try {
@@ -311,33 +348,24 @@ describe('meal photo agent API compatibility', () => {
 
   it('cancels after HTTP 202 while the search tool is executing and never resumes the model or resurrects the analysis', async () => {
     setWait('10')
-    let started!: (signal: AbortSignal) => void
-    const active = new Promise<AbortSignal>((resolve) => { started = resolve })
-    let settled!: () => void
-    const finished = new Promise<void>((resolve) => { settled = resolve })
-    vi.mocked(searchMealCatalog).mockImplementationOnce(async (_db, _userId, _query, signal) => {
-      started(signal)
-      try {
-        await new Promise<void>((_resolve, reject) => {
-          if (signal.aborted) reject(signal.reason)
-          else signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-        })
-      } finally {
-        settled()
-      }
-      return { matches: [], examples: [] }
+    let started!: () => void
+    const active = new Promise<void>((resolve) => { started = resolve })
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => { release = resolve })
+    vi.mocked(searchFoods).mockImplementationOnce(async () => {
+      started()
+      await hold
+      return { items: [], hasMore: false }
     })
     const fetchMock = mockModel([candidate('tofu', tofuId)])
     const r = await submit()
     expect(r.status).toBe(202)
     const id = r.json.analysis.id
-    const signal = await active
-    expect(signal.aborted).toBe(false)
+    await active
     const d = await call(discard, 'DELETE', analysisPath(id), { cookie: alice.cookie, params: { id } })
     expect(d.status).toBe(200)
     expect(d.json).toEqual({ ok: true })
-    expect(signal.aborted).toBe(true)
-    await finished
+    release()
     // Give the background job a chance to finish its conditional update.
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(fetchMock).toHaveBeenCalledTimes(1)

@@ -61,6 +61,8 @@ const schema = z.object({
   OPENAI_COMPAT_BASE_URL: z.string().optional(),
   OPENAI_COMPAT_API_KEY: z.string().optional(),
   OPENAI_COMPAT_MODEL: z.string().optional(),
+  AI_AGENT_MAX_ROUNDS: z.coerce.number().int().min(2).default(10),
+  AI_AGENT_DEBUG: bool(false),
   AI_TIMEOUT_MS: z.coerce.number().int().min(1000).default(120000),
   /** how long the upload waits for the answer before the page switches to polling */
   AI_INLINE_WAIT_MS: z.coerce.number().int().min(0).default(20000),

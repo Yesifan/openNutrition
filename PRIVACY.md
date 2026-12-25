@@ -15,7 +15,8 @@ This is the short version for people reading the code.
   if photo analysis is set up and you use it (with an outside provider only after you opt in). In the
   Yesifan fork, server meal-photo analysis with an OpenAI-compatible provider also sends the
   relevant visible catalog search results (food names, IDs, source, brand, nutrition basis, serving
-  details and basic nutrient values) and example food names under the same consent. It does not
+  details and basic nutrient values) under the same consent. Optional server-side AI debug logs
+  may retain search terms and validation diagnostics; they are disabled by default. It does not
   send diary records, account IDs or private review notes. The Android APK also checks for updates
   against opennutrition.ch without account data. Product pictures from
   Open Food Facts load from their servers.

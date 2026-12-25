@@ -70,7 +70,7 @@ describe('request-local meal agent provider context', () => {
     const signal = new AbortController().signal
     const requests = stubFetch((body) => body.messages.some((m) => m.role === 'tool')
       ? final(JSON.stringify(answer('rice', rice.id))) : tool('rice'))
-    const searchFoods = vi.fn(async (_query: string, _signal: AbortSignal) => ({ matches: [rice], examples: [] }))
+    const searchFoods = vi.fn(async (_query: string, _signal: AbortSignal) => ({ matches: [rice] }))
     const onSelected = vi.fn<(selected: Map<string, Food>) => void>()
     const provider = visionProvider(cfg, { searchFoods, onSelected })!
     const raw = await provider.analyze('QUJD', signal, 'en')
@@ -101,12 +101,12 @@ describe('request-local meal agent provider context', () => {
     const searchRice = vi.fn(async (_query: string, _signal: AbortSignal) => {
       enteredRice.release()
       await releaseRice.promise
-      return { matches: [rice], examples: [] }
+      return { matches: [rice] }
     })
     const searchPork = vi.fn(async (_query: string, _signal: AbortSignal) => {
       enteredPork.release()
       await releasePork.promise
-      return { matches: [pork], examples: [] }
+      return { matches: [pork] }
     })
     const selectedRice = vi.fn<(selected: Map<string, Food>) => void>()
     const selectedPork = vi.fn<(selected: Map<string, Food>) => void>()
@@ -152,7 +152,7 @@ describe('request-local meal agent provider context', () => {
     const original = JSON.stringify({ value: 42 })
     const requests = stubFetch(() => final(original))
     const context: MealContext = {
-      searchFoods: vi.fn(async () => ({ matches: [rice], examples: [] })),
+      searchFoods: vi.fn(async () => ({ matches: [rice] })),
       onSelected: vi.fn(),
     }
     const task: VisionTask = { kind, prompt: 'explicit task instructions', schema: { type: 'object', properties: { value: { type: 'number' } } } }

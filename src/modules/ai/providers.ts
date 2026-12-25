@@ -195,7 +195,7 @@ function openaiCompatible(c: AiConfig, mealContext?: MealContext): VisionProvide
             // Some compatible APIs reject response_format together with native tools.
             ...(tools.length ? { tools, tool_choice: 'auto' } : {}),
           }, s, headers),
-          mealContext.searchFoods, img, locale, signal,
+          mealContext.searchFoods, img, locale, signal, mealContext.options,
         )
         mealContext.onSelected(result.selected)
         return JSON.stringify(result.analysis)
